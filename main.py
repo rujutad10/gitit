@@ -6,8 +6,8 @@ from pathlib import Path
 import json
 import hashlib
 import zlib
-
-
+import time 
+import traceback
 
 
 
@@ -55,7 +55,7 @@ class blob(gitobj):
 
    
 class Tree(gitobj):
-    def __init__(self, entries:List[Tuple[str,str,str]]):
+    def __init__(self, entries:List[Tuple[str,str,str]]=None):
         self.entries=entries or []
         content=self.serialize_entries()
         super().__init__("tree", content)
@@ -65,7 +65,7 @@ class Tree(gitobj):
         content=b""
         for mode,name,objhash in sorted(self.entries):
             # sorted to ensure consistency accross multiple highlights
-            content+=f"{mode} {name}\0{objhash}".encode()
+            content+=f"{mode} {name}\0".encode()
             content+=bytes.fromhex(objhash)
 
         return content
@@ -92,7 +92,56 @@ class Tree(gitobj):
         return tree
 
             
-        
+class commit(gitobj):
+    def __init__(self, tree_hash:str, parent_hash:str,author:str,committer:str, msg:str, timestamp:int=None):
+        self.tree_hash=tree_hash
+        self.parent_hash=parent_hash
+        self.author=author
+        self.committer=committer
+        self.msg=msg
+        self.time=timestamp or int(time.time())    
+        content=self.serialize_commit()
+        super().__init__("commit", content)
+    def serialize_commit(self):
+        lines=[f"tree {self.tree_hash}"]
+        for par in self.parent_hash:
+            lines.append(f"parent {par}")
+        lines.append(f"author {self.author} {self.time} +0000")
+        lines.append(f"committer {self.committer} {self.time} +0000")
+        lines.append("")
+        lines.append(self.msg)
+        # lines as list used instead of string to optimize time complexity 
+        return "\n".join(lines).encode() 
+
+    @classmethod
+    def from_content(cls,content:bytes)->commit:
+        lines=content.decode().split("\n")
+        tree_hash=None
+        parent_hashes=[]
+        author=None
+        committer=None
+        message=""
+        i=0
+        for i, line in enumerate(lines):
+            if line.startswith("tree "):
+                tree_hash = line[5:]
+            elif line.startswith("parent "):
+                parent_hashes.append(line[7:])
+            elif line.startswith("author "):
+                author_parts = line[7:].rsplit(" ", 2)
+                author = author_parts[0]
+                timestamp = int(author_parts[1])
+            elif line.startswith("committer "):
+                committer_parts = line[10:].rsplit(" ", 2)
+                committer = committer_parts[0]
+            elif line == "":
+                message_start = i + 1
+                break
+
+        message = "\n".join(lines[message_start:])
+        commit = cls(tree_hash, parent_hashes, author, committer, message, timestamp)
+        return commit 
+
          
 
 class repo:
@@ -105,9 +154,9 @@ class repo:
         
         #ref dir 
         self.refs=self.gitit/"refs"
-        self.heads=self.refs/"heads" # this will have all the branch names
+        self.head_dir=self.refs/"heads" # this will have all the branch names
 
-        #head
+        #head file 
         self.head=self.gitit/"head"
 
         #index
@@ -119,7 +168,7 @@ class repo:
         self.gitit.mkdir()
         self.obj.mkdir()
         self.refs.mkdir()
-        self.heads.mkdir()
+        self.head_dir.mkdir()
         
         
         # creating a head , pointing it to a master branch 
@@ -161,7 +210,7 @@ class repo:
                 self.add_file(rel_path)
                 add_count += 1
 
-        self.save_index(index)
+        # self.save_index(index)
         if add_count>0:
             print(f"added {add_count} files from {full_path}")
         else:
@@ -218,25 +267,15 @@ class repo:
 
         print(f"added {path} to index with hash {bhash}")
     
-    def create_tree(self)->str:
+    def create_tree_from_index(self)->str:
         index = self.load_index()
         if not index:
             tree=Tree()
             return self.store_obj(tree)
-        keys=index.keys()
-        tree_hash={}
-        for k in keys:
-            val=index[k]
-            t_hash=val[:2]
-
-
-
-    def commit(self, message:str, author:str="gitit user <user@gitit.com>",):
-        # create a tree obj from index 
-        tree_hash=self.create_tree()
+        # tree_hash=self.create_tree()
         dirs={}
         files={}
-        for fp,bhash in self.index.items():
+        for fp,bhash in index.items():
             parts=fp.split("/")
 
             if len(parts)==1:
@@ -246,18 +285,98 @@ class repo:
                 # file is in some sub dir 
                 dir_name=parts[0]
                 if dir_name not in dirs:
-                    dir[dir_name]={}
+                    dirs[dir_name]={}
                 current=dirs[dir_name]
                 for p in parts[1:-1]:
                     if p not in current:
                         current[p]={}
                     current=current[p]
                 current[parts[-1]]=bhash
-        root_entr={**files}
-        for dirname, dir_cont in dirs.items():
-            root_entr[dirname]=dir_cont
+        def create_tree(entries_dict:Dict):
+            tree=Tree()
+            for name, bhash in entries_dict.items():
+                # bhash here can be the actual bhash, or val for a dict     
+                if isinstance(bhash,str):
+                    # if it is just a file directly, it will just have a blob hash
+                    tree.add_entry("100644",name, bhash)
+                if isinstance(bhash, dict):
+                    # if it is a nested folder 
+                    subtree_hash=create_tree(bhash)
+                    tree.add_entry("40000",name,subtree_hash)
+                return self.store_obj(tree)
+            root_entr={**files}
+            for dirname, dir_cont in dirs.items():
+                root_entr[dirname]=dir_cont
+            return create_tree(root_entr)
+
+    def get_curr_branch(self)->str:
+        if not self.head.exists():
+            return "master"
+        h=self.head.read_text().strip()
+        if h.startswith("refs: refs/heads/"):
+            return h[17:]
+        return "head"
+
+    def get_branch_commit(self,curr_branch:str):
+        branch=self.head_dir/curr_branch
+        if branch.exists():
+            return branch.read_text().strip()
+        return None
+    
+    def set_branch_commit(self,curr_branch:str,comm_hash:str):
+        branch=self.head_dir/curr_branch
+        branch.write_text(comm_hash+"\n")
+
+
+    def load_obj(self, obj_hash:str)->gitobj:
+        obj_dir=self.obj/ obj_hash[:2]
+        obj_file=obj_dir/obj_hash[2:]
+        if obj_file.exists():
+            raise FileNotFoundError(f"object {obj_hash} does not exist")
+        return gitobj.deserialize(obj_file.read_bytes()) 
+
+
+    def commit(self, message:str, author:str="gitit user <user@gitit.com>",):
+        # create a tree obj from index 
+        tree_hash=self.create_tree_from_index()
+        curr_branch=self.get_curr_branch()
+        # refs/href has all the breanches, with their commit hashes 
+        parent_comm=self.get_branch_commit(curr_branch)
+        par_hash=parent_comm or []
+
+
+        # every time we commit we clear the index, 
+        # so if a file is already committed , and no changes have been made after the last commit , how do we check it 
+        # since we clear the index file everytime we commit, we will check if index is null
+        # so basically this logic handles the case, where the staging area is empty and the user tries to commit 
+        index=self.load_index()
+        if not index:
+            print("nothing to commit, working tree clean")
+            return None
+
+        if parent_comm:
+            par_git_obj=self.load_obj(parent_comm)
+            par_commit_data=commit.from_content(par_git_obj.content)
+            # now we get the tree hash 
+            if tree_hash==par_commit_data.tree_hash:
+                print("nothing to commit, working tree clean")
+                return None
+
+
+
+
+        comm=commit(tree_hash,par_hash,author,author,message)
+        comm_hash=self.store_obj(comm)
+
+        self.set_branch_commit(curr_branch,comm_hash)
+        self.save_index({})
+        print(f"created commit {comm_hash} on {curr_branch} ")
+        return comm_hash
+    
         
-                
+
+
+        
         
 
 
@@ -280,14 +399,14 @@ def main():
     add_parse.add_argument(
         "paths", nargs="+", help="adding one or more files"
     )
-    args=parser.parse_args()
+    
     
     # commit 
     commit_parse=subparsers.add_parser("commit",help="to create a new commit")
     # git commit -m "message"
     commit_parse.add_argument("-m","--message", help="commit message", required=True)
-    commit_parse.add_argument("-author", help="author name and email", required=True)
-
+    commit_parse.add_argument("-author", help="author name and email", required=False)
+    args=parser.parse_args()
 
     if not args.cmd:
         parser.print_help()
@@ -303,19 +422,19 @@ def main():
             if not r.gitit.exists():
                 print("repo doesnt a exist")
                 return 
-            for p in args.paths:
-                r.add_path(p)
+            for path in args.paths:
+                r.add_path(path)
         elif args.cmd=="commit":
             if not r.gitit.exists():
                 print("repo doesnt a exist")
                 return 
             author=args.author or "gitit user <user@gitit.com>"
-            r.commit(p)
+            r.commit(args.message,author)
 
     
 
     except Exception as e:
-        print(f"error:{e}")
+        traceback.print_exc()
         sys.exit(1)
 
     # print(args)
