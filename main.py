@@ -35,13 +35,15 @@ class gitobj:
         # here we dont need instance specific states, 
         # we just directly apply the funciton to an entire class not a specific variable 
         # when we want to create a new instance entirely we use CLASS METHOD 
-        decompress=zlib.decompress(data)
-        find_null=decompress.find(b"\0")
-        header=decompress[:find_null]
-        content=decompress[find_null+1:]
-        
-        obj_type,size=header.split(" ")
-        return cls(obj_type,content)
+        decompressed = zlib.decompress(data)
+        null_idx = decompressed.find(b"\0")
+        header = decompressed[:null_idx].decode()
+        content = decompressed[null_idx + 1 :]
+
+        parts = header.split()
+        obj_type = parts[0]
+
+        return cls(obj_type, content)
 
 class blob(gitobj):
     # blob stores the acutal content of the file, doesnt store the filename  or the path, 
@@ -71,7 +73,7 @@ class Tree(gitobj):
         return content
 
     def add_entry(self, mode :str,name:str, objhash:str):
-        self.entries.append(mode,name,objhash)
+        self.entries.append([mode,name,objhash])
         self.content=self.serialize_entries()
     
     @classmethod
@@ -81,11 +83,11 @@ class Tree(gitobj):
         i=0
         while i<len(content):
             findnull=content.find(b"\0",i)
-            if findnull is -1:
+            if findnull == -1:
                 break
             mn=content[i:findnull].decode()
             mode, name= mn.split(" ",1)
-            objhash=content[findnull: findnull+21].hex()
+            objhash=content[findnull+1: findnull+21].hex()
             # we know that sha1 alwaysa has 21 size 
             tree.entries.append([mode,name,objhash])
             i=findnull+21
@@ -202,9 +204,11 @@ class repo:
         # .rglob retutrns everything from the given path all files and dir inside it 
         index=self.load_index()
         add_count=0
+        protected = {".gitit", ".git", "main.py", "__pycache__"}
+
         for fp in full_path.rglob("*"):#to get everything from the foldeer
             if fp.is_file():
-                if ".gitit" in fp.parts:
+                if any(part in protected for part in fp.parts):
                     continue
                 rel_path = str(fp.relative_to(self.path))
                 self.add_file(rel_path)
@@ -303,11 +307,11 @@ class repo:
                     # if it is a nested folder 
                     subtree_hash=create_tree(bhash)
                     tree.add_entry("40000",name,subtree_hash)
-                return self.store_obj(tree)
-            root_entr={**files}
-            for dirname, dir_cont in dirs.items():
-                root_entr[dirname]=dir_cont
-            return create_tree(root_entr)
+            return self.store_obj(tree)
+        root_entr={**files}
+        for dirname, dir_cont in dirs.items():
+            root_entr[dirname]=dir_cont
+        return create_tree(root_entr)
 
     def get_curr_branch(self)->str:
         if not self.head.exists():
@@ -331,7 +335,7 @@ class repo:
     def load_obj(self, obj_hash:str)->gitobj:
         obj_dir=self.obj/ obj_hash[:2]
         obj_file=obj_dir/obj_hash[2:]
-        if obj_file.exists():
+        if not obj_file.exists():
             raise FileNotFoundError(f"object {obj_hash} does not exist")
         return gitobj.deserialize(obj_file.read_bytes()) 
 
@@ -373,15 +377,123 @@ class repo:
         print(f"created commit {comm_hash} on {curr_branch} ")
         return comm_hash
     
-        
+    def get_files_from_tree(self,tree_hash:str,prefix:str=""):
+        # to recursively get all the file paths from the commits tree,
+        # used to get the file set, which contains all the files to be cleared when switching branches
+
+        files=set()
+        try:
+            tree_obj=self.load_obj(tree_hash)
+            tree_tree=Tree.from_content(tree_obj.content)
+            for mode,name, obj_hash in tree_tree.entries:
+                full_name=f"{prefix}{name}"
+                if mode.startswith("100"):
+                    files.add(full_name)
+                elif mode.startswith("400"):
+                    subtree_files=self.get_files_from_tree(obj_hash,f"{full_name}/")
+                    files.update(subtree_files)
+        except Exception as e:
+            print(f"warning, couldnt    read from tree {tree_hash}: {e}")
+        return files
+
+    def restore_tree(self, tree_hash:str,path:str):
+        # reconstructs files/dir/blob objects stored in tree hash of a commit 
+    
+        tree_obj=self.load_obj(tree_hash)
+        tree_tree=Tree.from_content(tree_obj.content)
+        for mode,name, obj_hash in tree_tree.entries:
+            full_path=path/name
+            if mode.startswith("100"):
+                blob_obj=self.load_obj(obj_hash )
+                b=blob(blob_obj.content)
+                full_path.write_bytes(b.content)
+            elif mode.startswith("400"):
+                full_path.mkdir(exist_ok=True)
+                self.restore_tree(obj_hash,full_path)
+                
+
+
+
+    def clear_working_dir(self,branch:str,ftc:set[str]):
+        # deletes all the files in the current branch, restores all teh files from target branch 
+        # target branch = branch we are switching to 
+        # so this fn gets all the files from current branch , deletes them from the dir using the unlink function
+        # changes head to point to the new branch 
 
 
         
+        # get commit of the newest branch we are on 
+        target_comm_hash=self.get_branch_commit(branch)
+        if not target_comm_hash:
+            return
+        # traverse over all the ftc and remove them 
+        protected = {".gitit", ".git", "main.py", "__pycache__"}
+        for rel_path in sorted(ftc):
+            rel = Path(rel_path)
+            # we will first create the absolute path from rel_path
+            if rel.parts and rel.parts[0] in protected:
+                continue
+            full_path=self.path/rel_path
+            try:
+                if full_path.is_file():
+                    full_path.unlink()# removing the ftc file paths from the directory 
+            except Exception:
+                pass
+
+        target_comm_obj=self.load_obj(target_comm_hash)
+        target_commit=commit.from_content(target_comm_obj.content)
+        # print("PARSED TREE HASH:", target_commit.tree_hash)
+        # print(target_comm_obj.content.decode())
+        if target_commit.tree_hash:
+            self.restore_tree(target_commit.tree_hash,self.path)
+        self.save_index({})
         
 
 
+    def checkout(self,branch:str,create_branch:bool):
+        # work flow of checkout
+        # collect files on the curr branch ie the curr branches latest commit 
+        # all tracked files from the previous branch's latest commit-- recursively decoding the tree hash of the prev commit 
+        # check if target branch exists, or create branch accordingly 
+        # move head to point to it 
+        # clear_working_dir to clear files from prev branches latest commit 
+        # restore_tree reconstructs files from target branches latest commit -- to reconstruct the target branch as it was the last before we switched brancehs 
 
-
+        # *** when CREATING A NEW BRANCH -- the latest commit on the current branch is carried forward to the new created branch *****
+        
+        prev_branch=self.get_curr_branch()
+        files_to_clear=set()
+        try:
+            prev_comm_hash=self.get_branch_commit(prev_branch)
+            if prev_comm_hash:
+                prev_comm_obj=self.load_obj(prev_comm_hash)
+                prev_comm=commit.from_content(prev_comm_obj.content)
+                if prev_comm.tree_hash:
+                    files_to_clear=self.get_files_from_tree(prev_comm.tree_hash)
+        except Exception:
+            files_to_clear=set()
+        
+        branch_file=self.head_dir/branch
+        if not branch_file.exists():
+            if create_branch:
+                if prev_comm_hash:
+                    self.set_branch_commit(branch,prev_comm_hash)
+                    print(f"created new branch {branch}")
+                else:
+                    print("no commits yet, cant create new branch")
+                    return
+            else:
+                print(f"{branch} not found"
+                    )
+                return
+        self.head.write_text(f"refs: refs/heads/{branch}")
+        
+        
+        # restore working dir, remove file_to_clear, add committed files 
+        self.clear_working_dir(branch,files_to_clear)
+        
+        print(f"switched to branch {branch}")
+            
 
 def main():
     parser=argparse.ArgumentParser(
@@ -406,8 +518,17 @@ def main():
     # git commit -m "message"
     commit_parse.add_argument("-m","--message", help="commit message", required=True)
     commit_parse.add_argument("-author", help="author name and email", required=False)
-    args=parser.parse_args()
+    
 
+    # checkout 
+    checkout_parser=subparsers.add_parser("checkout",help="create/move to a new branch")
+    checkout_parser.add_argument("branch", help="branch to switch to")
+    checkout_parser.add_argument("-b","--create-branch",action="store_true",help="create and switch to a new branch")
+
+    
+    
+    
+    args=parser.parse_args()
     if not args.cmd:
         parser.print_help()
         return 
@@ -430,7 +551,11 @@ def main():
                 return 
             author=args.author or "gitit user <user@gitit.com>"
             r.commit(args.message,author)
-
+        elif args.cmd=="checkout":
+            if not r.gitit.exists():
+                print("repo doesnt a exist")
+                return 
+            r.checkout(args.branch, args.create_branch)
     
 
     except Exception as e:
