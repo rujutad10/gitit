@@ -493,6 +493,70 @@ class repo:
         self.clear_working_dir(branch,files_to_clear)
         
         print(f"switched to branch {branch}")
+    
+
+    def branch(self,name:str,delete:bool=False):
+        if delete and name:
+            branch_file=self.head_dir/name
+            if branch_file.exists():
+                branch_file.unlink()
+                print(f"branch {name} deleted successfully")
+                return
+            else:
+                print(f"branch {name} not found")
+                return
+        if name:
+            # to create a new branch 
+            curr_branch=self.get_curr_branch()
+            curr_comm=self.get_branch_commit(curr_branch)
+            if curr_comm:
+                self.set_branch_commit(name, curr_comm)
+                print(f"new branch {name} created")
+            else:
+                print("no commits,cant create new branch")
+
+        else:
+            curr_branch=self.get_curr_branch()
+            branches=[]
+            for b in self.head_dir.iterdir():
+                if b.is_file():
+                    b=b.name
+                    branches.append(b)
+            
+            for b in branches:
+                
+                curr="* " if b==curr_branch else "  "
+                print(f"{curr}{b}")
+
+    def log(self,max:int=10):
+        curr_branch=self.get_curr_branch()
+        curr_comm=self.get_branch_commit(curr_branch)
+        if not curr_comm:
+            print(f"no commits on current branch{curr_branch}")
+            return 
+        c=0
+        while curr_comm and c<max:
+            comm_obj=self.load_obj(curr_comm)
+            comm=commit.from_content(comm_obj.content)
+            print(f"commit {curr_comm}")
+            print(f"author: {comm.author}")
+            print(f"date: {time.ctime(comm.time)}")
+            print(f"\n      {comm.msg}")
+            c+=1
+            curr_comm=comm.parent_hash[0] if comm.parent_hash else None
+
+
+
+
+        
+
+
+
+
+
+
+
+
             
 
 def main():
@@ -525,9 +589,16 @@ def main():
     checkout_parser.add_argument("branch", help="branch to switch to")
     checkout_parser.add_argument("-b","--create-branch",action="store_true",help="create and switch to a new branch")
 
-    
-    
-    
+    # branch 
+    branch_parser=subparsers.add_parser("branch", help="list all existing branches")
+    branch_parser.add_argument("name",nargs='?')
+    branch_parser.add_argument("-b","--create-branch",action="store_true",help="create and switch to a new branch")
+    branch_parser.add_argument("-d","--delete",action="store_true",help="to delete the branch")
+
+    # log 
+    log_parser=subparsers.add_parser("log",help="to list out all the commits on the current branch")
+    log_parser.add_argument("-n","--max_count", type=int, default=10,help="limit commits shown")
+
     args=parser.parse_args()
     if not args.cmd:
         parser.print_help()
@@ -556,6 +627,18 @@ def main():
                 print("repo doesnt a exist")
                 return 
             r.checkout(args.branch, args.create_branch)
+        elif args.cmd=="branch":
+            if not r.gitit.exists():
+                print("repo doesnt a exist")
+                return 
+            r.branch(args.name, args.delete)
+        elif args.cmd=="log":
+            if not r.gitit.exists():
+                print("repo doesnt a exist")
+                return 
+            r.log(args.max_count)
+        
+        
     
 
     except Exception as e:
